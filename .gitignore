@@ -1,0 +1,7 @@
+link.key
+cache/
+kanit/
+yedekler/
+settings.json
+__pycache__/
+venv/

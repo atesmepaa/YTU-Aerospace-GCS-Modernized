@@ -1,0 +1,9 @@
+# Raspberry Pi 5 — Python 3.10+
+# picamera2, OpenCV ve numpy pip ile DEĞİL, apt ile kurulur (README'ye bak):
+#   sudo apt install python3-picamera2 python3-opencv python3-numpy
+# Test edilen sürümler: pymavlink 2.4.50, pyserial 3.5
+pymavlink>=2.4.40
+pyserial>=3.5
+
+# Telemetri şifrelemesi (link.key varsa)
+cryptography>=41

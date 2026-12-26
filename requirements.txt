@@ -1,0 +1,7 @@
+# Yer istasyonu (PC) — Python 3.10+
+# Test edilen sürümler: PySide6-Essentials 6.12.1, pyserial 3.5
+PySide6-Essentials>=6.6
+pyserial>=3.5
+
+# Telemetri şifrelemesi (link.key varsa)
+cryptography>=41
