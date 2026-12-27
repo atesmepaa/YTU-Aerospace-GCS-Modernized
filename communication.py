@@ -39,7 +39,8 @@ class SiKLink:
     def __init__(self, on_message, on_link_status, on_delivery):
         """
         on_message(msg: dict)      — RPi'den gelen her mesaj
-        on_link_status(s: str)     — "BEKLENİYOR" | "BAĞLI" | "ZAYIF" | "KOPUK" | "ŞİFRE" (anahtar uymuyor)
+        on_link_status(s: str)     — "PORT" (açılamadı) | "BEKLENİYOR" | "BAĞLI" | "ZAYIF" | "KOPUK"
+                                     | "ŞİFRE" (anahtar uymuyor)
         on_delivery(msg, ok: bool) — send_reliable sonucu (RPi aldı / alamadı)
         """
         self._on_message     = on_message
@@ -49,6 +50,7 @@ class SiKLink:
         self.codec      = LineCodec()
         self._bad_lines = 0      # son çözülen satırdan beri çözülemeyenler
         self._sik: serial.Serial | None = None
+        self._open_error: str | None = None
         self._lock = threading.Lock()
 
         # Kanal başına onay bekleyen tek mesaj. Aynı kanalda yeni mesaj eskisinin yerine
@@ -159,9 +161,12 @@ class SiKLink:
             with self._lock:
                 self._sik = new_sik
             self._last_ui_status = None   # durum etiketi yeniden yazılsın
+            self._open_error = None
             print(f"[SiK] {port}@{baud} açıldı")
         except Exception as e:
-            print(f"[SiK] Port açılamadı: {e}")
+            if str(e) != self._open_error:   # her denemede aynı satırı yazma
+                self._open_error = str(e)
+                print(f"[SiK] {port} açılamadı, radyo takılınca kendiliğinden bağlanır: {e}")
 
     def _close_sik_locked(self):
         """Lock zaten alınmışken portu kapat."""
@@ -221,7 +226,6 @@ class SiKLink:
             with self._lock:
                 is_none = self._sik is None
             if is_none:
-                self._on_link_status("YENİDEN BAĞLANILIYOR...")
                 self._try_open()
             time.sleep(2.0)
 
@@ -229,7 +233,9 @@ class SiKLink:
         """pc_link gelmese bile telemetri akışından bağlantı durumu çıkar."""
         while True:
             now = time.time()
-            if self._bad_lines >= 10:
+            if not self.is_open:
+                status = "PORT"
+            elif self._bad_lines >= 10:
                 status = "ŞİFRE"
             elif self.last_rx_time == 0.0:
                 status = "BEKLENİYOR"
@@ -242,7 +248,7 @@ class SiKLink:
                 else:
                     status = "KOPUK"
 
-            if status != self._last_ui_status and self.is_open:
+            if status != self._last_ui_status:
                 self._last_ui_status = status
                 self._on_link_status(status)
 

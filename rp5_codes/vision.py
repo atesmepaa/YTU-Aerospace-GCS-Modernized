@@ -7,14 +7,12 @@ import math
 import socket
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from picamera2 import Picamera2
+from ps5_camera import CAM_HFOV_DEG, Ps5Camera
+from targets import TARGETS, area_m2
 
 # =======================
 # AYARLAR
 # =======================
-FRAME_W = 1280
-FRAME_H = 720
-
 STREAM_HOST = "0.0.0.0"
 STREAM_PORT = 5005
 STREAM_FPS  = 15
@@ -33,19 +31,14 @@ RED_UPPER2 = np.array([180, 255, 255])
 BLUE_LOWER = np.array([100, 120, 70])
 BLUE_UPPER = np.array([130, 255, 255])
 
-MIN_AREA = 700    # px — bundan küçük lekeler gürültü sayılır
+MIN_AREA = 400    # px — bundan küçük lekeler gürültü sayılır
 
-# Lensin yatay görüş açısı (derece); hedefin gerçek boyutunu hesaplamak için.
-# bridge.py'deki CAM_HFOV_DEG ile aynı olmalı.
-CAM_HFOV_DEG = 62.0
-
-# Alandaki dört şekil. Kareler sabit kanat hedefleridir ve algılanmamalıdır (şartname 8.3.3).
 # doluluk: şeklin alanı / çevrel dairesinin alanı (dönmeye ve uzaklığa bağlı değildir)
 #   üçgen 0,41   kare 0,64   altıgen 0,83
-# alan_m2: gerçek alan; irtifa ve lens hatasına karşı geniş tutulur
+# aspect: en az kısa/uzun kenar oranı; dikdörtgen cisimler (araba, çatı) kare sayılmasın
 SHAPES = {
-    "altigen": {"color": "blue", "name": "MAVI ALTIGEN",   "fill": (0.74, 0.93), "corners": (5, 8), "area_m2": 10.39},
-    "ucgen":   {"color": "red",  "name": "KIRMIZI UCGEN",  "fill": (0.33, 0.52), "corners": (3, 4), "area_m2": 0.433},
+    4: {"fill": (0.54, 0.72), "corners": (4, 5), "aspect": 0.78},
+    3: {"fill": (0.33, 0.52), "corners": (3, 4), "aspect": 0.0},
 }
 AREA_TOLERANCE = 2.6     # gerçek alanın en az 1/2,6'sı, en çok 2,6 katı
 
@@ -125,11 +118,10 @@ class TargetTracker:
 
 class VisionSystem:
     def __init__(self):
-        # HQ Camera (libcamera) handle
-        self.picam2 = None
+        self.camera = Ps5Camera()
 
         self.frame_lock  = threading.Lock()
-        self.frame_bgr   = None
+        self.frame_bgr   = None    # henüz işlenmemiş son kare
 
         self.jpeg_lock   = threading.Lock()
         self.latest_jpeg = None
@@ -138,7 +130,7 @@ class VisionSystem:
 
         # Bridge'in son durum yayını; gelene kadar hiçbir olay gönderilmez
         self.ctl_lock = threading.Lock()
-        self._ctl     = {"active": False, "want": "altigen", "hold": 0, "alt": 0.0}
+        self._ctl     = {"active": False, "want": next(iter(TARGETS)), "hold": 0, "alt": 0.0}
         self._ctl_t   = float("-inf")
 
         self.tracker = TargetTracker()
@@ -182,63 +174,47 @@ class VisionSystem:
     # Başlat
     # =======================
     def start(self):
-        self._open_camera()
         threading.Thread(target=self._ctl_loop,     daemon=True).start()
         threading.Thread(target=self._capture_loop, daemon=True).start()
         threading.Thread(target=self._detect_loop,  daemon=True).start()
         threading.Thread(target=self._mjpeg_server, daemon=True).start()
-        print("[Vision] started (HQ Camera).")
         while not self._stop:
             time.sleep(1)
 
     # =======================
-    # HQ Kamera (Picamera2)
+    # Kamera
     # =======================
-    def _open_camera(self):
-        self.picam2 = Picamera2()
-
-        # Video config: düşük gecikme için main stream
-        cfg = self.picam2.create_video_configuration(
-            main={"size": (FRAME_W, FRAME_H), "format": "RGB888"},
-            controls={
-                # İstersen stabilize etmek için aç/kapat:
-                # "AeEnable": True,
-                # "AwbEnable": True,
-            }
-        )
-        self.picam2.configure(cfg)
-
-        # Bazı sistemlerde kamera oturması için kısa bekleme iyi gelir
-        self.picam2.start()
-        time.sleep(0.2)
-
-        print(f"[Vision] HQ camera open {FRAME_W}x{FRAME_H}")
-
     def _capture_loop(self):
-        """
-        HQ kameradan frame oku.
-        Picamera2'nin "RGB888" formatı bellekte B,G,R sırasındadır (OpenCV'nin
-        beklediği sıra). Burada renk dönüşümü YAPILMAZ; yapılırsa kırmızı/mavi yer değişir.
-        """
+        """Kare okur; kamera koparsa (titreşim, kablo) firmware'i yeniden yükleyip bağlanır."""
+        last_error = None
         while not self._stop:
             try:
-                frame = self.picam2.capture_array()
-                with self.frame_lock:
-                    self.frame_bgr = frame
+                self.camera.open()
+                last_error = None
+                while not self._stop:
+                    frame = self.camera.read()
+                    with self.frame_lock:
+                        self.frame_bgr = frame
             except Exception as e:
-                print(f"[Vision] capture err: {e}")
-                time.sleep(0.05)
+                if str(e) != last_error:   # aynı hatayı tekrar tekrar yazma
+                    last_error = str(e)
+                    print(f"[Kamera] {e}")
+                with self.jpeg_lock:
+                    self.latest_jpeg = None   # eski görüntü canlı sanılmasın
+            finally:
+                self.camera.close()
+            time.sleep(1.0)
 
     # =======================
-    # Tespit (~25 Hz)
+    # Tespit (kamera hızında, en çok 30 Hz)
     # =======================
     def _detect_loop(self):
         while not self._stop:
             with self.frame_lock:
-                frame = None if self.frame_bgr is None else self.frame_bgr.copy()
+                frame, self.frame_bgr = self.frame_bgr, None   # aynı kare iki kez sayılmasın
 
             if frame is None:
-                time.sleep(0.02)
+                time.sleep(0.005)
                 continue
 
             h, w = frame.shape[:2]
@@ -265,15 +241,13 @@ class VisionSystem:
                 self._send_udp(msg)
 
             state = "ORTALANIYOR" if active and hold else "ARANIYOR" if active else "IZLEME"
-            cv2.putText(frame, f"{state}: {SHAPES[want]['name']}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
+            cv2.putText(frame, f"{state}: {TARGETS[want]['name']}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
                         0.8, (255, 255, 255), 2)
 
             ok, jpg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
             if ok:
                 with self.jpeg_lock:
                     self.latest_jpeg = jpg.tobytes()
-
-            time.sleep(0.04)  # ~25 Hz
 
     @staticmethod
     def _color_mask(hsv, color: str):
@@ -289,7 +263,7 @@ class VisionSystem:
     @staticmethod
     def classify(contour, color: str, m2_per_px: float, relaxed: bool = False) -> str | None:
         """
-        Kontur aranan hedeflerden biri mi? Kare ve tanınmayan şekillerde None.
+        Kontur hedeflerden biri mi? Tanınmayan şekillerde None.
         relaxed: hedefe kilitliyken köşe sayısı ve boyut aranmaz (üstünde yük olabilir).
         """
         hull   = cv2.convexHull(contour)
@@ -299,13 +273,16 @@ class VisionSystem:
             return None
         fill    = area / (math.pi * radius * radius)
         corners = len(cv2.approxPolyDP(hull, 0.035 * cv2.arcLength(hull, True), True))
-        for cls, s in SHAPES.items():
-            if s["color"] != color or not s["fill"][0] <= fill <= s["fill"][1]:
+        w, h = cv2.minAreaRect(hull)[1]
+        for cls, target in TARGETS.items():
+            s = SHAPES[target["corners"]]
+            if (target["color"] != color or not s["fill"][0] <= fill <= s["fill"][1]
+                    or min(w, h) < s["aspect"] * max(w, h)):
                 continue
             if relaxed:
                 return cls
             size_ok = (m2_per_px <= 0 or
-                       1 / AREA_TOLERANCE <= area * m2_per_px / s["area_m2"] <= AREA_TOLERANCE)
+                       1 / AREA_TOLERANCE <= area * m2_per_px / area_m2(cls) <= AREA_TOLERANCE)
             if s["corners"][0] <= corners <= s["corners"][1] and size_ok:
                 return cls
         return None
@@ -335,7 +312,7 @@ class VisionSystem:
                 wanted = cls == want
                 cv2.drawContours(frame, [c], -1, (0, 255, 0) if wanted else draw, 4 if wanted else 2)
                 cv2.circle(frame, (int(cx), int(cy)), 6, (0, 255, 0), -1)
-                cv2.putText(frame, SHAPES[cls]["name"] + ("" if wanted else " (secilmedi)"), (x, y - 10),
+                cv2.putText(frame, TARGETS[cls]["name"] + ("" if wanted else " (secilmedi)"), (x, y - 10),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0) if wanted else draw, 2)
                 if wanted and (best is None or m["m00"] > best["area"]):
                     best = {"cls": cls, "dx": cx - w / 2, "dy": cy - h / 2, "area": m["m00"]}
@@ -356,12 +333,16 @@ class VisionSystem:
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                 self.end_headers()
 
+                last = time.monotonic()
                 while not parent._stop:
                     with parent.jpeg_lock:
                         jpg = parent.latest_jpeg
                     if jpg is None:
+                        if time.monotonic() - last > 1.0:
+                            break   # kamera yok: bağlantıyı kapat ki arayüz bunu göstersin
                         time.sleep(0.03)
                         continue
+                    last = time.monotonic()
                     try:
                         self.wfile.write(b"--frame\r\n")
                         self.wfile.write(b"Content-Type: image/jpeg\r\n")

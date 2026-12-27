@@ -17,6 +17,8 @@ import serial
 from pymavlink import mavutil
 
 from link_crypto import LineCodec
+from ps5_camera import CAM_HFOV_DEG
+from targets import TARGETS, drop_alt_m
 
 # =======================
 # AYARLAR
@@ -42,17 +44,13 @@ MAGNET_RELAY = 0
 # Yükün kameraya göre yeri (m). Yük kameranın arkasındaysa ileri eksi, sağındaysa sağ artı.
 LOAD_FWD_M   = -0.15
 LOAD_RIGHT_M = 0.0
-# Hedef ortalandıktan sonra bu irtifaya (m) alçalıp bırakır. Yük durduğu yerde ölçüldüğü için
-# alçaktan bırakmak puan kazandırır; ama hedefin tamamı kadrajda kalmalıdır (altıgen 4 m, üçgen 1 m).
-DROP_ALT_M   = {"altigen": 7.0, "ucgen": 4.0}
+# Hedefler, boyutları ve bırakma irtifaları targets.py içindedir.
 
 # =======================
 # Hedefe ortalama
 # =======================
 # Kameranın düşeyden öne yatıklığı (derece). 0 = tam aşağı bakıyor (önerilen).
 CAM_TILT_DEG  = 0.0
-# Lensin yatay görüş açısı (derece). Yanlışsa araç yine ortalar, yalnızca daha hızlı/yavaş gider.
-CAM_HFOV_DEG  = 62.0
 
 AIM_RADIUS_M     = 0.20   # hedefe bu kadar yaklaşınca...
 AIM_RADIUS_LATE  = 0.45   # ...(sürenin yarısı geçtiyse bu kadar)...
@@ -256,7 +254,7 @@ class RPiBridge:
         self._ready_mission = None   # {"name","id","count"}: Pixhawk'a doğrulanarak yüklenen
 
         # Vision durumu — state_lock altında
-        self.target        = "altigen"   # yükün bırakılacağı hedef: "altigen" | "ucgen"
+        self.target        = next(iter(TARGETS))   # yükün bırakılacağı hedef (targets.py)
         self.released      = False   # yük bu görevde bırakıldı
         self._aim_since    = None    # hedef ne zamandır mıknatısın altında
         self._target_t     = 0.0     # son hedef ölçümü
@@ -610,7 +608,7 @@ class RPiBridge:
         if not self._hb_fresh():
             return fail("Pixhawk bağlı değil")
         if name == "task2":
-            if target not in DROP_ALT_M:
+            if target not in TARGETS:
                 return fail("hedef seçilmedi")
             if self._magnet_on is None:
                 return fail(f"röle ayarlı değil (RELAY{MAGNET_RELAY + 1}_FUNCTION, RELAY{MAGNET_RELAY + 1}_PIN)")
@@ -767,7 +765,8 @@ class RPiBridge:
                 ours = msg.get("cls") == self.target
                 if t == "vision_guided" and not hold and ours:
                     self._report_target(msg)
-                    self._acquire_hold(token)
+                    # Fren yaparken hedef kadrajdan çıkabilir: ilk görüldüğü yeri şimdiden sakla
+                    self._acquire_hold(token, self._ground_point(msg), sent_t)
                 elif t == "vision_target" and hold and ours:
                     seen = self._ground_point(msg)
                     if seen:
@@ -817,7 +816,7 @@ class RPiBridge:
         dist  = math.hypot(fwd, right)
         speed = min(AIM_SPEED_LIMIT, AIM_GAIN * dist)
         unseen = now - self._target_t
-        excess = self._alt - max(DROP_ALT_M[self.target], AIM_MIN_ALT_M)
+        excess = self._alt - max(drop_alt_m(self.target), AIM_MIN_ALT_M)
         down   = 0.0
         if unseen < TARGET_FRESH_S:
             if excess > 0.2 and dist < 1.0:
@@ -869,7 +868,7 @@ class RPiBridge:
         self._command(mavutil.mavlink.MAV_CMD_DO_SET_MISSION_CURRENT, next_seq, token=token)
         self._release_hold(token, "vision:released→AUTO")
 
-    def _acquire_hold(self, token: int):
+    def _acquire_hold(self, token: int, target_pos: tuple | None, seen_t: float):
         with self.state_lock:
             if self._op_token != token or self._current_mode_id != MODE_AUTO:
                 return
@@ -884,7 +883,9 @@ class RPiBridge:
                 self._hold_counter += 1
                 self._hold_id       = self._hold_counter
                 self._hold_start_t  = time.monotonic()
-                self._aim_since = self._target_pos = None
+                self._aim_since     = None
+                self._target_pos    = target_pos
+                self._target_t      = seen_t
             else:
                 self._hold_wanted = False
         if ok:

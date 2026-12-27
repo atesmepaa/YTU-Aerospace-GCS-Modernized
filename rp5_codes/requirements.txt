@@ -1,9 +1,12 @@
 # Raspberry Pi 5 — Python 3.10+
-# picamera2, OpenCV ve numpy pip ile DEĞİL, apt ile kurulur (README'ye bak):
-#   sudo apt install python3-picamera2 python3-opencv python3-numpy
+# OpenCV, numpy ve libusb pip ile DEĞİL, apt ile kurulur (README'ye bak):
+#   sudo apt install python3-opencv python3-numpy libusb-1.0-0
 # Test edilen sürümler: pymavlink 2.4.50, pyserial 3.5
 pymavlink>=2.4.40
 pyserial>=3.5
 
 # Telemetri şifrelemesi (link.key varsa)
 cryptography>=41
+
+# PS5 kamerasına firmware yükleme
+pyusb>=1.2

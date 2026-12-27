@@ -61,8 +61,8 @@ class HorizonWidget(QWidget):
             self.valid = False
             self.update()
 
-    def paintEvent(self, _event):
-        p = QPainter(self)
+    @theme.safe_paint
+    def paintEvent(self, p):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         side = min(self.width(), self.height()) - 4
         r    = side / 2
@@ -300,8 +300,8 @@ class CameraView(QWidget):
         self.state_changed.emit("Canlı" if live else "Bağlantı yok", theme.OK if live else theme.ERROR)
         self.update()
 
-    def paintEvent(self, _event):
-        p = QPainter(self)
+    @theme.safe_paint
+    def paintEvent(self, p):
         p.fillRect(self.rect(), QColor(theme.GLASS))
         if self._image is not None:
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
@@ -518,8 +518,9 @@ class _Shade(QWidget):
         self.setGeometry(parent.rect())
         self.show()
 
-    def paintEvent(self, _event):
-        QPainter(self).fillRect(self.rect(), QColor(4, 10, 15, 165))
+    @theme.safe_paint
+    def paintEvent(self, p):
+        p.fillRect(self.rect(), QColor(4, 10, 15, 165))
 
 
 def ask(parent, title: str, body: str, action: str, facts=(), danger: bool = False) -> bool:

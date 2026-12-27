@@ -37,7 +37,7 @@ BAT_LOW, BAT_CRITICAL = 35, 20   # yüzde
 
 # Bulunan hedeflerin kamera görüntüsü buraya kaydedilir (hakeme kanıt)
 EVIDENCE_DIR = Path(__file__).resolve().parent / "kanit"
-TARGET_NAMES = {"altigen": "Mavi altıgen", "ucgen": "Kırmızı üçgen"}
+TARGET_NAMES = {"kare": "Mavi kare", "ucgen": "Kırmızı üçgen"}
 
 CMD_LABELS = {
     "hold": "HOLD", "rtl": "RTL", "land": "LAND", "kill": "ACİL DURDUR",
@@ -64,7 +64,8 @@ STATUS_TEXT = (
 
 LINK_TEXT = {
     "BAĞLI": ("Bağlı", theme.OK), "ZAYIF": ("Zayıf", theme.WARN), "KOPUK": ("Kopuk", theme.ERROR),
-    "BEKLENİYOR": ("Bekleniyor", theme.WARN), "ŞİFRE": ("Anahtar uymuyor", theme.ERROR),
+    "PORT": ("Port açılmadı", theme.ERROR), "BEKLENİYOR": ("Bekleniyor", theme.WARN),
+    "ŞİFRE": ("Anahtar uymuyor", theme.ERROR),
 }
 
 
@@ -312,6 +313,7 @@ class GcsWindow(QMainWindow):
         pane.layout().addWidget(foot)
 
         self.map.points_changed.connect(self._plan_changed)
+        self.map.point_refused.connect(lambda text: self.toasts.show_message(text, "warn"))
         self.map.layer_status.connect(self._map_status)
         self._map_pane_ref = pane
         self._map_note = ""
@@ -646,9 +648,8 @@ class GcsWindow(QMainWindow):
         if not self.map.drone:
             self.toasts.show_message("Araç konumu yok. GPS gelince tekrar dene ya da Nokta ekle ile "
                                      "haritadan seç.", "warn")
-        elif not self.map.add_point(*self.map.drone):
-            self.toasts.show_message("Bu görevin tüm noktaları kondu. Taşımak için sürükle, silmek için "
-                                     "sağ tıkla.", "warn")
+        else:
+            self.map.add_point(*self.map.drone)
 
     def _read_params(self) -> PlanParams:
         """Kutulardaki değerler; geçersiz girişte ValueError. Gizli kutular da denetlenir."""
@@ -691,8 +692,10 @@ class GcsWindow(QMainWindow):
             self._refresh_map_state()
 
     def _refresh_map_state(self):
-        plan, _ = self.map.plan()
-        if plan:
+        plan, _, assumed = self.map.preview()
+        if plan and assumed:
+            self._map_pane_ref.set_state(f"yaklaşık {plan.length_m:.0f} m, önizleme", theme.MUTED)
+        elif plan:
             loaded = self._uploaded is not None and self._uploaded == self._snapshot()
             self._map_pane_ref.set_state(f"{plan.length_m:.0f} m, " +
                                          ("Pixhawk'ta" if loaded else "yüklenmedi"),

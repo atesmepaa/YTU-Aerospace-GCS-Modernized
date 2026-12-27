@@ -3,17 +3,18 @@
 # =======================
 
 import json
+import sys
 from pathlib import Path
 
 # Bu üçü arayüzdeki AYARLAR penceresinden de değiştirilebilir. Oradan kaydedilen
 # değerler settings.json'a yazılır ve aşağıdakilerin yerine geçer.
-SIK_PORT = "COM6"
+SIK_PORT = "COM6" if sys.platform == "win32" else "/dev/ttyUSB0"
 SIK_BAUD = 57600
 
 RPI_STREAM_URL = "http://192.168.1.232:5005"
 
 # Görev parametreleri (metre, m/s). Kutular boşsa varsayılan kullanılır.
-DEFAULT_ALT_M     = 12.0     # altıgenin tamamı kadraja rahat sığar
+DEFAULT_ALT_M     = 12.0     # 4 m'lik karenin tamamı kadraja rahat sığar
 MIN_ALT_M         = 3.0
 MAX_ALT_M         = 120.0
 DEFAULT_SPACING_M = 6.0

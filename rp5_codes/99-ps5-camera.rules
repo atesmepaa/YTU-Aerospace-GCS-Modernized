@@ -1,0 +1,3 @@
+# PS5 kamerası: root olmadan firmware yükleyebilmek ve görüntü alabilmek için
+SUBSYSTEM=="usb", ATTR{idVendor}=="05a9", ATTR{idProduct}=="0580", GROUP="plugdev", MODE="0660"
+SUBSYSTEM=="usb", ATTR{idVendor}=="05a9", ATTR{idProduct}=="058c", GROUP="plugdev", MODE="0660"

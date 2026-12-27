@@ -15,6 +15,9 @@ from dataclasses import dataclass, field
 
 M_PER_DEG = 111320.0
 ARC_STEP_DEG = 45.0      # direk etrafında ardışık noktaların açısı
+MAX_LANES    = 60        # taramada en çok şerit (görev Pixhawk'a sığsın)
+MIN_HOME_GAP_M = 2.0     # kalkış yeri direğe bundan yakın olamaz
+MAX_REACH_M  = 5000.0    # bundan uzaktaki noktalara rota hesaplanmaz
 TURN_ACCEL   = 2.0       # dönüşte beklenen yanal ivme (m/s²), yalnızca süre tahmini için
 
 
@@ -139,6 +142,33 @@ def _finish(field_: Field, legs: list, scan=None) -> Plan:
 # Görev 1 — iki direk arasında 2 tur sonsuz (∞), Şekil 6
 # ------------------------------------------------------------------
 
+def _clearance(a, b, c) -> float:
+    """c noktasının a-b doğru parçasına uzaklığı."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    sq = dx * dx + dy * dy
+    t  = 0.0 if sq < 1e-9 else min(1.0, max(0.0, ((c[0] - a[0]) * dx + (c[1] - a[1]) * dy) / sq))
+    return math.dist((a[0] + t * dx, a[1] + t * dy), c)
+
+
+def _from_home(h, side: float, d: float, r: float) -> list[tuple[float, float]]:
+    """
+    Kalkış yerinden (h) Direk 1'in yanındaki (0, side) noktasına, direklerin üstünden geçmeyen
+    ara noktalar. Gerekirse Direk 1'in arkasından (pist tarafından) dolanır; direklerin
+    arasından geçmez. Dönüşte aynı yol tersten uçulur.
+    """
+    poles = ((0.0, 0.0), (d, 0.0))
+    if min(math.dist(h, p) for p in poles) < MIN_HOME_GAP_M:
+        raise ValueError(f"Araç bir direğin {MIN_HOME_GAP_M:g} m'den yakınında. Kalkış için uzaklaştır.")
+    k = math.copysign(r, h[1])
+    for via in ([], [(-r, 0.0)], [(-r, side)], [(-r, k), (-r, side)]):
+        path = [h, *via, (0.0, side)]
+        if all(_clearance(a, b, p) >= min(0.7 * r, 0.9 * math.dist(h, p))
+               for a, b in zip(path, path[1:]) for p in poles):
+            return via
+    raise ValueError("Kalkış yerinden rota direğin üstünden geçiyor. Aracı Direk 1'in arkasına, "
+                     "pist tarafına al.")
+
+
 def plan_task1(pole1, pole2, home, radius_m: float, speed: float, laps: int = 2,
                flip: bool = False) -> Plan:
     """
@@ -150,13 +180,14 @@ def plan_task1(pole1, pole2, home, radius_m: float, speed: float, laps: int = 2,
         raise ValueError(f"Direkler arası {f.length:.0f} m; {radius_m:g} m yarıçap için çok yakın.")
     h, d, r = f.to_local(home), f.length, radius_m
     a = math.degrees(math.asin(2 * r / d))           # çapraz geçişlerin teğet açısı
-    pts = [h, (0.0, r)]
+    via = _from_home(h, r, d, r)
+    pts = [h, *via, (0.0, r)]
     for lap in range(laps):
         pts += _arc(d, r, +1, 0.0 if lap == 0 else -a, 180.0 + a)
         pts += _arc(0.0, r, -1, -a, 180.0 + a)
     # Dönüş: kalkıştaki gibi Direk 1'in gidiş yanından (üstünden geçmeden) piste
     pts += _arc(d, r, +1, -a, _exit_angle(d, r, (0.0, r)))
-    pts += [(0.0, r), h]
+    pts += [(0.0, r), *via[::-1], h]
     return _finish(f, [(speed, pts)])
 
 
@@ -191,6 +222,9 @@ def plan_task2(pole1, pole2, corner_a, corner_b, home, spacing_m: float, scan_sp
     along_x = (x2 - x1) >= (s2 - s1)
     lo, hi  = (s1, s2) if along_x else (x1, x2)
     n       = max(1, math.ceil((hi - lo) / spacing_m - 1e-6))
+    if n > MAX_LANES:
+        raise ValueError(f"Tarama alanı {hi - lo:.0f} m genişliğinde, {n} şerit çıkıyor (en çok {MAX_LANES}). "
+                         "Köşeleri veya şerit aralığını düzelt.")
     levels  = [lo + (hi - lo) * (i + 0.5) / n for i in range(n)]
     ends    = (x2, x1) if along_x else (s2, s1)
     lanes   = []
@@ -210,10 +244,11 @@ def plan_task2(pole1, pole2, corner_a, corner_b, home, spacing_m: float, scan_sp
             options.append((math.dist((d, -r), pts[0]) + math.dist(pts[-1], h), pts))
     lanes = min(options, key=lambda o: o[0])[1]
 
-    out = [h, (0.0, r)] + _arc(d, r, +1, 0.0, max(180.0, _exit_angle(d, r, lanes[0])))
+    out = [h, *_from_home(h, r, d, r), (0.0, r)] + _arc(d, r, +1, 0.0, max(180.0, _exit_angle(d, r, lanes[0])))
     # Dönüşte Direk 1'in alan tarafından geçilir. Yükler erken biterse araç alanın neresinde
     # olursa olsun bu noktaya gider; yolu direklerin üstünden geçmez.
-    return _finish(f, [(transit_speed, out), (scan_speed, lanes), (transit_speed, [(0.0, -r), h])],
+    return _finish(f, [(transit_speed, out), (scan_speed, lanes),
+                       (transit_speed, [(0.0, -r), *_from_home(h, -r, d, r)[::-1], h])],
                    scan=1)
 
 
@@ -234,6 +269,11 @@ class PlanParams:
     scan_speed: float     # Görev 2 tarama hızı
 
 
+def assumed_home(pole1, pole2) -> tuple[float, float]:
+    """Araç konumu yokken önizleme için varsayılan kalkış yeri: Direk 1'in 15 m gerisi."""
+    return Field(pole1, pole2).to_latlon(-15.0, 0.0)
+
+
 def build_plan(task: str, points, home, p: PlanParams, flip: bool = False) -> Plan:
     """Uçulacak görev. Eksik veya anlamsız girdide operatöre gösterilecek ValueError."""
     missing = [POINT_NAMES[i] for i in range(NEEDED[task]) if points[i] is None]
@@ -241,6 +281,11 @@ def build_plan(task: str, points, home, p: PlanParams, flip: bool = False) -> Pl
         raise ValueError(f"Haritada eksik nokta: {', '.join(missing)}.")
     if home is None:
         raise ValueError("Araç konumu yok. Kalkış yeri bilinmeden rota çizilemez, GPS'i bekle.")
+    far = max(math.dist((0, 0), ((q[0] - home[0]) * M_PER_DEG,
+                                 (q[1] - home[1]) * M_PER_DEG * math.cos(math.radians(home[0]))))
+              for q in points[:NEEDED[task]])
+    if far > MAX_REACH_M:
+        raise ValueError(f"Noktalardan biri araca {far / 1000:.0f} km uzakta.")
     if task == "task1":
         return plan_task1(points[0], points[1], home, p.radius, p.speed, flip=flip)
     return plan_task2(*points[:4], home, p.spacing, p.scan_speed, p.speed, p.radius)

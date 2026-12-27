@@ -3,5 +3,7 @@ cache/
 kanit/
 yedekler/
 settings.json
+firmware.bin
+test.jpg
 __pycache__/
 venv/

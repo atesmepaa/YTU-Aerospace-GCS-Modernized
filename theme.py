@@ -10,6 +10,7 @@ Sayılar ve parametre adları B612 ile yazılır (kokpit ekranları için tasarl
 B612'de ğ, ş, ı yok; bu yüzden Türkçe metinler Barlow Semi Condensed ile yazılır.
 """
 
+import traceback
 from functools import lru_cache
 from pathlib import Path
 
@@ -201,3 +202,28 @@ def stylesheet() -> str:
     QProgressBar {{ background: {RAISED}; border: none; max-height: 3px; }}
     QProgressBar::chunk {{ background: {ACCENT}; }}
     """
+
+
+# ======================================================================
+# Güvenli çizim
+# ======================================================================
+_reported: set[str] = set()
+
+
+def safe_paint(draw):
+    """
+    draw(self, p) → paintEvent. Çizimde hata olursa QPainter açık kalmaz (açık kalırsa Qt
+    programı çökertir); hata bir kez yazılır, ekranın kalanı ve uçuş düğmeleri çalışır.
+    """
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        try:
+            draw(self, p)
+        except Exception:
+            text = traceback.format_exc()
+            if text not in _reported:
+                _reported.add(text)
+                print(f"[Çizim] {type(self).__name__}:\n{text}")
+        finally:
+            p.end()
+    return paintEvent

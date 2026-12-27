@@ -23,7 +23,7 @@ from PySide6.QtWidgets import QWidget
 
 import config
 import theme
-from mission_logic import NEEDED, POINT_NAMES, Plan, PlanParams, build_plan, scan_area
+from mission_logic import NEEDED, POINT_NAMES, Plan, PlanParams, assumed_home, build_plan, scan_area
 from theme import num, ui
 
 TILE       = 256
@@ -31,6 +31,7 @@ CACHE_DIR  = Path(__file__).resolve().parent / "cache" / "tiles"
 CACHE_DAYS = 14        # bundan eski parça internet varsa tazelenir
 CACHE_MB   = 500
 MAX_LAT    = 85.05
+MIN_POINT_GAP_M = 3.0  # iki nokta bundan yakın konamaz
 # Esri'nin o yakınlıkta görüntü yokken gönderdiği "Map data not yet available" parçası
 NO_DATA_MD5 = "f27d9de7f80c13501f470595e327aa6d"
 
@@ -205,6 +206,7 @@ class TileStore:
 class MapView(QWidget):
     MIN_ZOOM, MAX_ZOOM = 3.0, 21.0
     points_changed    = Signal()
+    point_refused     = Signal(str)     # nokta neden konmadı
     layer_status      = Signal(str)      # boş değilse gösterilecek uyarı
     adding_changed    = Signal(bool)
     follow_changed    = Signal(bool)
@@ -317,6 +319,14 @@ class MapView(QWidget):
     def add_point(self, lat: float, lon: float) -> bool:
         i = self._next_point()
         if i is None:
+            self.point_refused.emit("Bu görevin tüm noktaları kondu. Taşımak için sürükle, silmek için "
+                                    "sağ tıkla.")
+            return False
+        near = next((k for k, q in enumerate(self.points)
+                     if q and distance_m(q, (lat, lon)) < MIN_POINT_GAP_M), None)
+        if near is not None:
+            self.point_refused.emit(f"{POINT_NAMES[i]}, {POINT_NAMES[near]} noktasına çok yakın. "
+                                    f"En az {MIN_POINT_GAP_M:g} m uzağa koy.")
             return False
         self.points[i] = (round(lat, 7), round(lon, 7))
         if self._next_point() is None:
@@ -340,14 +350,27 @@ class MapView(QWidget):
         self.update()
 
     def plan(self) -> tuple[Plan | None, str]:
-        """(görev, "") ya da (None, neden çizilemediği)."""
-        key = (self.task, tuple(self.points), self.home, self.params, self.flip)
+        """Uçulacak görev: (görev, "") ya da (None, neden çizilemediği). Araç konumu şart."""
+        return self._compute(self.home)
+
+    def preview(self) -> tuple[Plan | None, str, bool]:
+        """Çizim için. Araç konumu yoksa varsayılan kalkış yeriyle hesaplar: (görev, neden, varsayım mı)."""
+        if self.home or not (self.points[0] and self.points[1]):
+            return *self.plan(), False
+        try:
+            home = assumed_home(self.points[0], self.points[1])
+        except ValueError as e:
+            return None, str(e), True
+        return *self._compute(home), True
+
+    def _compute(self, home) -> tuple[Plan | None, str]:
+        key = (self.task, tuple(self.points), home, self.params, self.flip)
         if key != self._plan_key:
             self._plan_key = key
             try:
                 if self.params is None:
                     raise ValueError("Görev değerlerinden biri geçersiz.")
-                self._plan = (build_plan(self.task, self.points, self.home, self.params, self.flip), "")
+                self._plan = (build_plan(self.task, self.points, home, self.params, self.flip), "")
             except ValueError as e:
                 self._plan = (None, str(e))
         return self._plan
@@ -393,7 +416,7 @@ class MapView(QWidget):
 
     def fit(self):
         """Tüm noktaları, rotayı ve aracı kadraja sığdırır."""
-        plan, _ = self.plan()
+        plan = self.preview()[0]
         pts = [*filter(None, self.points), *(plan.path if plan else ())]
         if self.drone:
             pts.append(self.drone)
@@ -464,8 +487,8 @@ class MapView(QWidget):
 
     def mouseDoubleClickEvent(self, e):
         if self.adding:
-            self.mousePressEvent(e)
-        elif e.button() == Qt.MouseButton.LeftButton:
+            return   # çift tıklama aynı yere iki nokta koymasın
+        if e.button() == Qt.MouseButton.LeftButton:
             self.zoom_by(1.0, e.position())
 
     def wheelEvent(self, e):
@@ -536,8 +559,8 @@ class MapView(QWidget):
         return False
 
     # ---------------- çizim
-    def paintEvent(self, _event):
-        p = QPainter(self)
+    @theme.safe_paint
+    def paintEvent(self, p):
         p.fillRect(self.rect(), QColor(theme.GLASS))
         has_map = self._draw_tiles(p)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -576,8 +599,13 @@ class MapView(QWidget):
             p.drawLine(0, y, self.width(), y)
 
     def _draw_mission(self, p):
+        corners = None
         if self.task == "task2" and all(self.points):
-            corners = scan_area(*self.points)
+            try:
+                corners = scan_area(*self.points)
+            except ValueError:
+                pass   # direkler üst üste; nedeni haritanın üstünde yazar
+        if corners:
             area = QPolygonF([self.to_px(*q) for q in corners])
             p.setPen(QPen(QColor(theme.ACCENT), 2))
             p.setBrush(theme.rgba(theme.ACCENT, 0.13))
@@ -585,14 +613,16 @@ class MapView(QWidget):
             w, h = distance_m(corners[0], corners[1]), distance_m(corners[1], corners[2])
             box = area.boundingRect()
             self._tag(p, QPointF(box.center().x(), box.bottom() + 16), f"{w:.0f} × {h:.0f} m")
-        plan, _ = self.plan()
+        plan, _, assumed = self.preview()
         if plan:
             self._line(p, plan.path, theme.ACCENT, 2.2)
             self._arrows(p, plan.path)
-            start = self.to_px(*self.home)
+            start = self.to_px(*plan.path[0])
             p.setPen(QPen(QColor(0, 0, 0, 160), 2))
-            p.setBrush(QColor(theme.OK))
+            p.setBrush(QColor(theme.MUTED if assumed else theme.OK))
             p.drawEllipse(start, 6, 6)
+            if assumed:
+                self._tag(p, start + QPointF(0, 20), "varsayılan kalkış")
         elif self.points[0] and self.points[1]:
             self._line(p, self.points[:2], theme.ACCENT, 1.6, dashed=True)
 
@@ -600,8 +630,10 @@ class MapView(QWidget):
         """Rota üzerinde uçuş yönü; ekranda yaklaşık 90 pikselde bir."""
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor("white"))
-        walked = 45.0
-        pts = [self.to_px(*q) for q in path]
+        pts  = [self.to_px(*q) for q in path]
+        step = max(90.0, sum(math.hypot(b.x() - a.x(), b.y() - a.y())
+                             for a, b in zip(pts, pts[1:])) / 400)   # yakınlaşınca ok sayısı patlamasın
+        walked = step / 2
         for a, b in zip(pts, pts[1:]):
             d = b - a
             length = math.hypot(d.x(), d.y())
@@ -613,7 +645,7 @@ class MapView(QWidget):
                 p.rotate(math.degrees(math.atan2(d.y(), d.x())))
                 p.drawPolygon(QPolygonF([QPointF(6, 0), QPointF(-4, -4.5), QPointF(-4, 4.5)]))
                 p.restore()
-                walked += 90.0
+                walked += step
             walked -= length
 
     def _tag(self, p, center: QPointF, text: str):
@@ -647,14 +679,14 @@ class MapView(QWidget):
         for cls, t in self.targets.items():
             if "lat" not in t:
                 continue
-            sides, size, color, name = {"altigen": (6, 2.0, "#2f7bff", "Altıgen"),
+            sides, size, color, name = {"kare": (4, 2.83, "#2f7bff", "Kare"),
                                         "ucgen": (3, 0.58, "#ff3b3b", "Üçgen")}[cls]
             c = self.to_px(t["lat"], t["lon"])
             r = max(8.0, size / self.meters_per_px())
             p.setPen(QPen(QColor("white"), 2))
             p.setBrush(QColor(color))
             p.drawPolygon(QPolygonF([c + QPointF(r * math.sin(a), -r * math.cos(a))
-                                     for a in (2 * math.pi * k / sides for k in range(sides))]))
+                                     for a in (2 * math.pi * (k + (sides == 4) / 2) / sides for k in range(sides))]))
             self._tag(p, c + QPointF(0, r + 16), f"{name}: {t['state']}")
 
     def _draw_drone(self, p):
@@ -693,8 +725,15 @@ class MapView(QWidget):
         p.drawText(box, Qt.AlignmentFlag.AlignCenter, credit)
 
         n = self._next_point() if self.adding else None
-        hint = (f"{POINT_NAMES[n]} için haritaya tıkla" + (" (piste yakın olan)" if n == 0 else "")
-                if n is not None else "GPS konumu bekleniyor" if not self.drone else "")
+        plan, why, assumed = self.preview()
+        if n is not None:
+            hint = f"{POINT_NAMES[n]} için haritaya tıkla" + (" (piste yakın olan)" if n == 0 else "")
+        elif self._next_point() is None and plan is None:
+            hint = why   # rota neden çizilemedi
+        elif plan and assumed:
+            hint = "Önizleme. Araç konumu gelince rota gerçek kalkış yerinden çizilir"
+        else:
+            hint = "" if self.drone else "GPS konumu bekleniyor"
         if hint:
             self._tag(p, QPointF(self.width() / 2, 24), hint)
 
